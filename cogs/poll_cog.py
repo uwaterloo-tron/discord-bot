@@ -33,7 +33,15 @@ class PollCog(commands.Cog):
                 logging.debug(
                     f"Deadline passed for poll. Message ID: {poll['message_id']}"
                 )
-                await self.do_close(poll["message_id"], "DEADLINE PASSED")
+                try:
+                    await self.do_close(poll["message_id"], "DEADLINE PASSED")
+                except (discord.HTTPException, discord.InvalidData) as exc:
+                    # Keep the poll for the next check and process the other deadlines.
+                    logging.warning(
+                        "Could not close poll %s at its deadline: %s",
+                        poll["message_id"],
+                        exc,
+                    )
 
     @deadline_check.before_loop
     async def before_deadline_check(self):
@@ -273,6 +281,20 @@ class PollCog(commands.Cog):
             await message.edit(embed=embed)
 
     @commands.Cog.listener()
+    async def on_socket_response(self, payload: dict) -> None:
+        """Remove polls when their guild channel or thread is deleted."""
+        # discord.py 1.7 has no thread deletion listener and skips uncached channels.
+        if payload.get("t") not in ("CHANNEL_DELETE", "THREAD_DELETE"):
+            return
+        channel = payload["d"]
+        if channel.get("guild_id") is None:
+            return
+
+        await config.db["polls"].delete_many(
+            {"guild_id": int(channel["guild_id"]), "channel_id": int(channel["id"])}
+        )
+
+    @commands.Cog.listener()
     async def on_raw_message_delete(
         self, payload: discord.RawMessageDeleteEvent
     ) -> None:
@@ -507,12 +529,32 @@ class PollCog(commands.Cog):
         """
         Close the poll with the given message id.
 
-        :param message_id: The message id of the poll to be closed *must be in the database*.
+        :param message_id: The message id of the poll to be closed.
         :param reason: The footer explaining why the poll was closed.
         """
         polls_col = config.db["polls"]
         poll = await polls_col.find_one({"message_id": message_id})
+        if poll is None:
+            # The deletion listener may have run since the deadline check.
+            return
+
+        try:
+            await self._post_results(poll, reason)
+        except discord.NotFound:
+            logging.debug(
+                f"Poll channel or message disappeared. Message ID: {message_id}"
+            )
+
+        logging.debug(f"Removing poll from database. Message ID: {message_id}")
+        await polls_col.delete_one({"message_id": message_id})
+
+    async def _post_results(self, poll: dict, reason: str) -> None:
+        """Mark a poll closed and announce its results."""
+        message_id = poll["message_id"]
         channel = self.bot.get_channel(poll["channel_id"])
+        if channel is None:
+            # A cache miss alone does not mean the channel was deleted.
+            channel = await self.bot.fetch_channel(poll["channel_id"])
         poll_message = await channel.fetch_message(message_id)
 
         # Edit poll embed to show it is closed
@@ -539,9 +581,6 @@ class PollCog(commands.Cog):
 
         await poll_message.edit(embed=embed)
         await poll_message.reply(f'The following poll has ended: "{embed.title}"')
-
-        logging.debug(f"Removing poll from database. Message ID: {message_id}")
-        await polls_col.delete_one({"message_id": message_id})
 
 
 def setup(bot):
